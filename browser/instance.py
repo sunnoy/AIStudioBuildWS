@@ -144,8 +144,14 @@ def run_browser_instance(config):
                 logger.error("检测到Google登录页面（需要输入邮箱）。Cookie已完全失效。")
                 page.screenshot(path=os.path.join(screenshot_dir, f"FAIL_identifier_page_{diagnostic_tag}.png"))
                 return
-            elif expected_url.split('?')[0] in final_url:
+            elif "aistudio.google.com" in final_url and "accounts.google.com" not in final_url:
+                # 更宽松的匹配：只要是 aistudio.google.com 域名下的页面（且不是登录页），就认为成功
+                # 因为 Google AI Studio 会在不同的路径间重定向（/app, /apps, /prompts, /apps/drive 等）
                 
+                logger.info(f"✅ 成功导航到 AI Studio 页面")
+                logger.info(f"   预期域名: aistudio.google.com")
+                logger.info(f"   实际URL: {final_url}")
+                logger.info(f"   注意: AI Studio 可能会重定向到不同路径（/app, /apps/drive, /prompts 等），这是正常的")
                 logger.info("URL正确。现在等待页面完成初始加载...")
 
                 # --- NEW ROBUST STRATEGY: Wait for the loading spinner to disappear ---
@@ -178,6 +184,22 @@ def run_browser_instance(config):
                     #     f.write(page.content())
                     # logger.info(f"已保存包含错误信息的页面HTML: {html_path}")
                     return # Definitive failure, so we exit.
+
+                # --- 检查是否显示 "Page not found" 错误 ---
+                page_not_found_text = "Page not found"
+                page_not_found_locator = page.get_by_text(page_not_found_text, exact=False)
+                
+                if page_not_found_locator.is_visible(timeout=2000):
+                    logger.error(f"⚠️ 页面显示 'Page not found' 错误")
+                    logger.error("可能原因：")
+                    logger.error("  1. 文件/项目ID不存在或已被删除")
+                    logger.error("  2. 当前账号没有访问此文件/项目的权限")
+                    logger.error("  3. URL 配置错误")
+                    logger.error(f"建议：检查 URL ({expected_url}) 是否对该账号可访问")
+                    screenshot_path = os.path.join(screenshot_dir, f"FAIL_page_not_found_{diagnostic_tag}.png")
+                    page.screenshot(path=screenshot_path)
+                    logger.info(f"已保存 'Page not found' 页面截图: {screenshot_path}")
+                    return # 无权限访问，退出
 
                 # --- If no error, proceed to final confirmation (as a fallback) ---
                 logger.info("未检测到认证错误横幅。进行最终确认。")
