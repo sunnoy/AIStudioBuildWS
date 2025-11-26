@@ -6,6 +6,7 @@ import sys
 import time
 
 from browser.instance import run_browser_instance
+from browser.multi_context_instance import run_multi_context_instance
 from utils.logger import setup_logging
 from utils.paths import cookies_dir, logs_dir
 from utils.cookie_manager import CookieManager
@@ -20,6 +21,9 @@ flask_app = None
 def load_instance_configurations(logger):
     """
     使用CookieManager解析环境变量和cookies目录，为每个cookie来源创建独立的浏览器实例配置。
+    支持两种模式：
+    - 单实例模式 (MULTI_ACCOUNT_MODE=false): 每个cookie一个实例
+    - 多账号模式 (MULTI_ACCOUNT_MODE=true): 所有cookie在一个实例中
     """
     # 1. 读取所有实例共享的URL
     shared_url = clean_env_value(os.getenv("CAMOUFOX_INSTANCE_URL"))
@@ -36,6 +40,17 @@ def load_instance_configurations(logger):
     proxy_value = clean_env_value(os.getenv("CAMOUFOX_PROXY"))
     if proxy_value:
         global_settings["proxy"] = proxy_value
+    
+    # 读取保活间隔设置（秒）
+    keep_alive_interval = clean_env_value(os.getenv("KEEP_ALIVE_INTERVAL"))
+    if keep_alive_interval:
+        try:
+            global_settings["keep_alive_interval"] = int(keep_alive_interval)
+        except ValueError:
+            logger.warning(f"警告: KEEP_ALIVE_INTERVAL 值无效: {keep_alive_interval}，使用默认值 300 秒")
+            global_settings["keep_alive_interval"] = 300
+    else:
+        global_settings["keep_alive_interval"] = 300  # 默认 5 分钟
 
     # 3. 使用CookieManager检测所有cookie来源
     cookie_manager = CookieManager(logger)
@@ -46,24 +61,36 @@ def load_instance_configurations(logger):
         logger.error("错误: 未找到任何cookie来源（既没有JSON文件，也没有环境变量cookie）。")
         return None, None
 
-    # 4. 为每个cookie来源创建实例配置
-    instances = []
-    for source in sources:
-        if source.type == "file":
-            instances.append({
-                "cookie_file": source.identifier,
-                "cookie_source": source
-            })
-        elif source.type == "env_var":
-            # 从环境变量名中提取索引，如 "USER_COOKIE_1" -> 1
-            env_index = source.identifier.split("_")[-1]
-            instances.append({
-                "cookie_file": None,
-                "env_cookie_index": int(env_index),
-                "cookie_source": source
-            })
-
-    logger.info(f"将启动 {len(instances)} 个浏览器实例")
+    # 4. 检查是否启用多账号模式
+    multi_account_mode = clean_env_value(os.getenv("MULTI_ACCOUNT_MODE", "false")).lower() == "true"
+    
+    if multi_account_mode:
+        # 多账号模式：所有 cookie 在一个实例中
+        logger.info(f"🔀 多账号模式已启用：将 {len(sources)} 个账号合并到一个浏览器实例")
+        instances = [{
+            "mode": "multi_context",
+            "cookie_sources": sources
+        }]
+    else:
+        # 单实例模式：每个 cookie 一个实例（原有逻辑）
+        logger.info(f"📦 单实例模式：将为 {len(sources)} 个账号启动独立的浏览器实例")
+        instances = []
+        for source in sources:
+            if source.type == "file":
+                instances.append({
+                    "mode": "single",
+                    "cookie_file": source.identifier,
+                    "cookie_source": source
+                })
+            elif source.type == "env_var":
+                # 从环境变量名中提取索引，如 "USER_COOKIE_1" -> 1
+                env_index = source.identifier.split("_")[-1]
+                instances.append({
+                    "mode": "single",
+                    "cookie_file": None,
+                    "env_cookie_index": int(env_index),
+                    "cookie_source": source
+                })
 
     return global_settings, instances
 
@@ -91,29 +118,47 @@ def start_browser_instances():
             logger.warning(f"警告: 跳过一个无效的配置项 (缺少 url): {profile}")
             continue
 
-        cookie_source = final_config.get('cookie_source')
-
-        if cookie_source:
-            if cookie_source.type == "file":
-                logger.info(
-                    f"正在启动第 {i}/{len(instance_profiles)} 个浏览器实例 (file: {cookie_source.display_name})..."
-                )
-            elif cookie_source.type == "env_var":
-                logger.info(
-                    f"正在启动第 {i}/{len(instance_profiles)} 个浏览器实例 (env: {cookie_source.display_name})..."
-                )
+        # 检查运行模式
+        mode = profile.get('mode', 'single')
+        
+        if mode == 'multi_context':
+            # 多账号模式
+            cookie_sources = final_config.get('cookie_sources', [])
+            logger.info(
+                f"🚀 正在启动多账号浏览器实例 (包含 {len(cookie_sources)} 个账号)..."
+            )
+            for source in cookie_sources:
+                logger.info(f"   - {source.display_name}")
+            
+            process = multiprocessing.Process(target=run_multi_context_instance, args=(final_config,))
+            browser_processes.append(process)
+            process.start()
+            
         else:
-            logger.error(f"错误: 配置中缺少cookie_source对象")
-            continue
+            # 单实例模式（原有逻辑）
+            cookie_source = final_config.get('cookie_source')
 
-        process = multiprocessing.Process(target=run_browser_instance, args=(final_config,))
-        browser_processes.append(process)
-        process.start()
+            if cookie_source:
+                if cookie_source.type == "file":
+                    logger.info(
+                        f"正在启动第 {i}/{len(instance_profiles)} 个浏览器实例 (file: {cookie_source.display_name})..."
+                    )
+                elif cookie_source.type == "env_var":
+                    logger.info(
+                        f"正在启动第 {i}/{len(instance_profiles)} 个浏览器实例 (env: {cookie_source.display_name})..."
+                    )
+            else:
+                logger.error(f"错误: 配置中缺少cookie_source对象")
+                continue
 
-        # 如果不是最后一个实例，等待30秒再启动下一个实例，避免并发启动导致的高CPU占用
-        if i < len(instance_profiles):
-            logger.info(f"等待 30 秒后启动下一个实例...")
-            time.sleep(30)
+            process = multiprocessing.Process(target=run_browser_instance, args=(final_config,))
+            browser_processes.append(process)
+            process.start()
+
+            # 如果不是最后一个实例，等待30秒再启动下一个实例，避免并发启动导致的高CPU占用
+            if i < len(instance_profiles):
+                logger.info(f"等待 30 秒后启动下一个实例...")
+                time.sleep(30)
 
     # 等待所有进程
     try:
